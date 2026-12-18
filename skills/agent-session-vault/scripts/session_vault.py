@@ -440,8 +440,29 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
     for r in records:
         grouped[r["date"]].append(r)
 
+    now_rfc3339 = datetime.now(tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    today_str = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d")
+
     for day, items in sorted(grouped.items(), reverse=True):
-        lines = [f"# Agent Sessions — {day}", "", f"Total synthesized sessions: **{len(items)}**", ""]
+        day_agents = sorted({r["agent"] for r in items})
+        tags_yaml = ", ".join(["agent-sessions", *day_agents])
+        lines = [
+            "---",
+            "type: session-log",
+            f'title: "Agent Sessions — {day}"',
+            f'description: "Redacted cross-agent session digest for {day} ({len(items)} sessions)."',
+            f"tags: [{tags_yaml}]",
+            "status: stable",
+            f"created: {day}",
+            f"updated: {day}",
+            f'generated: {{ by: "process:agent-session-vault", at: "{now_rfc3339}" }}',
+            "---",
+            "",
+            f"# Agent Sessions — {day}",
+            "",
+            f"Total synthesized sessions: **{len(items)}**",
+            "",
+        ]
         for r in items:
             lines.append(
                 f"## `{r['agent']}` · `{r['session_id']}` ({r['mtime_iso']}, {r['records']} records, {r['size_kib']} KiB)"
@@ -452,6 +473,44 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
             lines.append(f"- **Vault path:** `{r['source_relpath']}`")
             lines.append("")
         (by_day_dir / f"{day}.md").write_text("\n".join(lines), encoding="utf-8")
+
+    # OKF v0.3 subdirectory index.md (NO frontmatter per OKF §8)
+    by_day_idx = ["# Daily Session Logs", ""]
+    for day, items in sorted(grouped.items(), reverse=True):
+        day_agents = ", ".join(sorted({r["agent"] for r in items}))
+        by_day_idx.append(
+            f"* [Agent Sessions — {day}]({day}.md) - {len(items)} sessions across {day_agents}"
+        )
+    (by_day_dir / "index.md").write_text("\n".join(by_day_idx) + "\n", encoding="utf-8")
+
+    # OKF v0.3 root index.md (WITH frontmatter per OKF §8.1)
+    root_idx = [
+        "---",
+        'okf_version: "0.3"',
+        'title: "Unified Agent Session Vault"',
+        'description: "Redacted cross-agent AI coding session history in OKF v0.3 format."',
+        "---",
+        "",
+        "# Unified Agent Session Vault",
+        "",
+        "## Daily Session Logs",
+        "",
+    ]
+    for day, items in sorted(grouped.items(), reverse=True):
+        day_agents = ", ".join(sorted({r["agent"] for r in items}))
+        root_idx.append(
+            f"* [Agent Sessions — {day}](by-day/{day}.md) - {len(items)} sessions across {day_agents}"
+        )
+    (out_dir / "index.md").write_text("\n".join(root_idx) + "\n", encoding="utf-8")
+
+    # OKF v0.3 root log.md (NO frontmatter per OKF §9)
+    log_lines = [
+        "# Vault Update Log",
+        "",
+        f"## {today_str}",
+        f"* **Synthesis**: Synthesized {len(records)} sessions across {len(grouped)} day(s).",
+    ]
+    (out_dir / "log.md").write_text("\n".join(log_lines) + "\n", encoding="utf-8")
 
     by_agent = Counter(r["agent"] for r in records)
     now_iso = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
@@ -480,9 +539,8 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
         safe_prompt = r["first_prompt"].replace("|", "\\|")
         idx.append(f"| [{r['date']}](by-day/{r['date']}.md) | `{r['agent']}` | `{r['session_id']}` | {safe_prompt} |")
 
-    (out_dir / "INDEX.md").write_text("\n".join(idx) + "\n", encoding="utf-8")
     print(f"Synthesized {len(records)} sessions across {len(by_agent)} agents into {out_dir}")
-    print(f"  - {out_dir / 'INDEX.md'}")
+    print(f"  - {out_dir / 'index.md'}")
     print(f"  - {digest_path}")
     print(f"  - {len(grouped)} daily files in {by_day_dir}")
     return 0

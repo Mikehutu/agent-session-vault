@@ -141,11 +141,18 @@ def test_synthesize_redaction_and_cross_agent_search(tmp_path: Path) -> None:
     run_cli("archive", "--home", str(fake_home), "--dest", str(vault))
     run_cli("synthesize", "--vault", str(vault), "--out", str(synth), "--days", "0")
 
-    index_md = (synth / "INDEX.md").read_text(encoding="utf-8")
+    index_md = (synth / "index.md").read_text(encoding="utf-8")
     digest_txt = (synth / "digest.jsonl").read_text(encoding="utf-8")
 
+    # OKF v0.3 bundle structure
+    assert 'okf_version: "0.3"' in index_md
+    assert (synth / "by-day" / "index.md").is_file()
+    assert (synth / "log.md").is_file()
+    day_files = list((synth / "by-day").glob("20*.md"))
+    assert day_files and "type: session-log" in day_files[0].read_text(encoding="utf-8")
+
     # UUID preserved (not "logs")
-    assert "abcdef12-3456-7890-abcd-ef1234567890" in index_md
+    assert "abcdef12-3456-7890-abcd-ef1234567890" in day_files[0].read_text(encoding="utf-8")
 
     # Zero unredacted secrets or emails
     for secret in ("TopSecret42", "ghp_1234567890abcdefghij123456", "user@corp.test"):
