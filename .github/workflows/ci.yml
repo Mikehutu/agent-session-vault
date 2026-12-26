@@ -5,23 +5,48 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  test:
-    strategy:
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-        python-version: ["3.10", "3.11", "3.12"]
-    runs-on: ${{ matrix.os }}
+  test-linux:
+    name: Linux (Python 3.10, 3.11, 3.12)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: astral-sh/setup-uv@v5
         with:
-          python-version: ${{ matrix.python-version }}
-      - name: Install pytest
-        run: python -m pip install pytest
-      - name: Run test suite
-        run: pytest -v
+          enable-cache: true
+          prune-cache: false
+      - name: Run test suite across Python 3.10, 3.11, 3.12
+        run: |
+          for py in 3.10 3.11 3.12; do
+            echo "=== Python $py ==="
+            uv run --python "$py" --with pytest pytest -v
+          done
       - name: Smoke-test CLI help and discover
         run: |
-          python3 skills/agent-session-vault/scripts/session_vault.py --help
-          python3 skills/agent-session-vault/scripts/session_vault.py discover --all
+          uv run --python 3.12 python skills/agent-session-vault/scripts/session_vault.py --help
+          uv run --python 3.12 python skills/agent-session-vault/scripts/session_vault.py discover --all
+
+  test-macos:
+    name: macOS (Python 3.12)
+    runs-on: macos-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          prune-cache: false
+      - name: Run test suite on macOS
+        run: uv run --python 3.12 --with pytest pytest -v
+      - name: Smoke-test CLI help and discover
+        run: |
+          uv run --python 3.12 python skills/agent-session-vault/scripts/session_vault.py --help
+          uv run --python 3.12 python skills/agent-session-vault/scripts/session_vault.py discover --all
