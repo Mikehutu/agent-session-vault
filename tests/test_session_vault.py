@@ -352,10 +352,10 @@ def test_log_appends_and_search_matches_project(tmp_path: Path) -> None:
 
 def test_agent_slug_collision_keeps_all_sessions(tmp_path: Path) -> None:
     vault = tmp_path / "vault"
-    for name in ("Codex", "codex"):
+    for name in ("codex", "codex!"):
         d = vault / name / "sessions"
-        d.mkdir(parents=True)
-        (d / f"{name}.json").write_text(
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "s.json").write_text(
             json.dumps({"messages": [{"role": "user", "content": f"work in {name}"}]}), encoding="utf-8"
         )
     out = tmp_path / "synth"
