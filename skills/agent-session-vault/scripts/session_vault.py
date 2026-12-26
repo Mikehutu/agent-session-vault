@@ -7,6 +7,7 @@ macOS, and WSL. Never uses --delete so archived transcripts survive X-day prunin
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import hashlib
 import json
 import os
@@ -42,14 +43,145 @@ REDACT_PATTERNS = [
 
 SKIP_DIRS = {"node_modules", "cache", ".cache", "bin", "__pycache__", ".git", "venv", ".venv"}
 
+_PAT_KV = REDACT_PATTERNS[0][0]
+_PAT_TOK = REDACT_PATTERNS[1][0]
+_PAT_HEX = REDACT_PATTERNS[3][0]
+_WS_RE = re.compile(r"\s")
+_LOCAL_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._%+-")
+_ASCII_WORD_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")
+_UNICODE_WORD_RE = re.compile(r"\w")
+_DOMAIN_RE = re.compile(r"[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+
+
+def _find_first_non_ws(text: str) -> int:
+    """Return index of first non-whitespace char, or -1 if text is all whitespace."""
+    n = len(text)
+    if n <= 65536:
+        stripped = text.lstrip()
+        return -1 if not stripped else n - len(stripped)
+    head = text[:4096]
+    if not head.isspace():
+        return 4096 - len(head.lstrip())
+    if text.isspace():
+        return -1
+    pos = 4096
+    while pos < n:
+        end = pos + 65536
+        seg = text[pos:end]
+        if not seg.isspace():
+            return pos + len(seg) - len(seg.lstrip())
+        pos = end
+    return -1
+
+
+def _sub_emails_linear(s: str) -> str:
+    """Strictly O(N) email redaction matching REDACT_PATTERNS[2] semantics exactly."""
+    find = s.find
+    at = find("@")
+    if at == -1:
+        return s
+    local_chars = _LOCAL_CHARS
+    ascii_word = _ASCII_WORD_CHARS
+    uword_match = _UNICODE_WORD_RE.match
+    domain_match = _DOMAIN_RE.match
+    out: list[str] = []
+    pos = 0
+    while at != -1:
+        start = at
+        while start > pos and s[start - 1] in local_chars:
+            start -= 1
+        while start < at:
+            c = s[start]
+            ch_cur = (c in ascii_word) if c < "\x80" else (uword_match(c) is not None)
+            if start > 0:
+                p = s[start - 1]
+                ch_prev = (p in ascii_word) if p < "\x80" else (uword_match(p) is not None)
+            else:
+                ch_prev = False
+            if ch_cur != ch_prev:
+                break
+            start += 1
+        if start < at:
+            m = domain_match(s, at + 1)
+            if m is not None:
+                out.append(s[pos:start])
+                out.append("[REDACTED_EMAIL]")
+                pos = m.end()
+                at = find("@", pos)
+                continue
+        at = find("@", at + 1)
+    if pos == 0:
+        return s
+    out.append(s[pos:])
+    return "".join(out)
+
+
+def _redact_chunk(s: str) -> str:
+    if ":" in s or "=" in s:
+        s = _PAT_KV.sub(r"\1=[REDACTED]", s)
+    if (
+        ("-" in s and ("sk-" in s or "xoxb-" in s or "xoxp-" in s))
+        or ("_" in s and ("ghp_" in s or "gho_" in s or "github_pat_" in s or "hf_" in s))
+        or "AIza" in s
+    ):
+        s = _PAT_TOK.sub("[REDACTED_TOKEN]", s)
+    if "@" in s:
+        s = _sub_emails_linear(s)
+    if len(s) >= 40:
+        s = _PAT_HEX.sub("[REDACTED_HEX]", s)
+    return s
+
 
 def redact(text: str, max_len: int = 280) -> str:
-    s = " ".join(text.split())
-    for pat, repl in REDACT_PATTERNS:
-        s = pat.sub(repl, s)
-    if len(s) > max_len:
-        s = s[: max_len - 1].rstrip() + "…"
-    return s
+    if not text:
+        return ""
+    start = 0
+    if text[0].isspace():
+        start = _find_first_non_ws(text)
+        if start == -1:
+            return ""
+    n = len(text)
+    rem = n - start
+    base_win = max(max_len * 8, 2048) if max_len > 0 else rem
+    if max_len <= 0 or rem <= base_win:
+        s = " ".join((text[start:] if start else text).split())
+        s = _redact_chunk(s)
+        return (s[: max_len - 1].rstrip() + "…") if len(s) > max_len else s
+
+    # Safety margin (> max KV prefix length "refresh_token :") guarantees any KV
+    # match spanning `cut` cannot modify s[:max_len].
+    safe_len = max_len + 32
+    win = base_win
+    step = base_win
+    while start + win < n:
+        pos = start + win
+        cut = text.find(" ", pos, pos + 512)
+        if cut == -1:
+            c_sp = text.find(" ", pos)
+            c_nl = text.find("\n", pos)
+            if c_sp != -1 and c_nl != -1:
+                cut = c_sp if c_sp < c_nl else c_nl
+            elif c_sp != -1:
+                cut = c_sp
+            elif c_nl != -1:
+                cut = c_nl
+            else:
+                m = _WS_RE.search(text, pos)
+                if m is None:
+                    break
+                cut = m.start()
+        if cut + base_win >= n:
+            break
+        s = " ".join(text[start:cut].split())
+        s = _redact_chunk(s)
+        if len(s) >= safe_len:
+            return s[: max_len - 1].rstrip() + "…"
+        step *= 2
+        win = (cut - start) + step
+
+    s = " ".join((text[start:] if start else text).split())
+    s = _redact_chunk(s)
+    return (s[: max_len - 1].rstrip() + "…") if len(s) > max_len else s
 
 
 SCHEMA_VERSION = 1
@@ -142,15 +274,66 @@ def iter_matching_files(
     if base.is_file():
         yield base
         return
-    for root, dirs, files in os.walk(base):
-        dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
-        for fn in files:
-            p = Path(root) / fn
-            if name_glob and not p.match(name_glob):
-                continue
-            if suffixes and not fn.endswith(suffixes):
-                continue
-            yield p
+    skip = SKIP_DIRS
+    simple_glob = bool(name_glob and "/" not in name_glob and os.sep not in name_glob)
+    glob_match = fnmatch.fnmatchcase if os.name == "posix" else fnmatch.fnmatch
+    parent_dir_req: str | None = None
+    if name_glob and not simple_glob:
+        parts = name_glob.split("/")
+        if (
+            len(parts) == 3
+            and parts[0] == "*"
+            and parts[2] == "*"
+            and "*" not in parts[1]
+            and "?" not in parts[1]
+            and "[" not in parts[1]
+        ):
+            parent_dir_req = parts[1]
+
+    stack = [str(base)]
+    while stack:
+        cur = stack.pop()
+        try:
+            it = os.scandir(cur)
+        except OSError:
+            continue
+        match_parent = (parent_dir_req is None) or (os.path.basename(cur) == parent_dir_req)
+        subdirs: list[str] = []
+        with it:
+            for entry in it:
+                name = entry.name
+                try:
+                    is_dir = entry.is_dir(follow_symlinks=False)
+                except OSError:
+                    continue
+                if is_dir:
+                    if name not in skip:
+                        subdirs.append(entry.path)
+                    continue
+                try:
+                    if entry.is_symlink() and entry.is_dir(follow_symlinks=True):
+                        continue
+                except OSError:
+                    continue
+                if suffixes and not name.endswith(suffixes):
+                    continue
+                if parent_dir_req is not None:
+                    if not match_parent:
+                        continue
+                    p = Path(entry.path)
+                    if p.match(name_glob):  # type: ignore[arg-type]
+                        yield p
+                elif simple_glob:
+                    if glob_match(name, name_glob):  # type: ignore[arg-type]
+                        yield Path(entry.path)
+                elif name_glob:
+                    p = Path(entry.path)
+                    if p.match(name_glob):
+                        yield p
+                else:
+                    yield Path(entry.path)
+        if subdirs:
+            stack.extend(reversed(subdirs))
 
 
 def agent_registry(home: Path = HOME) -> dict[str, dict]:
@@ -272,9 +455,12 @@ def cmd_discover(args: argparse.Namespace) -> int:
 
 
 def copy_if_newer(src: Path, dst: Path) -> bool:
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    if dst.exists():
-        s_st, d_st = src.stat(), dst.stat()
+    try:
+        d_st = dst.stat()
+    except FileNotFoundError:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        s_st = src.stat()
         if s_st.st_size == d_st.st_size and int(s_st.st_mtime) <= int(d_st.st_mtime):
             return False
     shutil.copy2(src, dst)
@@ -309,7 +495,6 @@ def cmd_archive(args: argparse.Namespace) -> int:
 
     copied_total = 0
     skipped_total = 0
-    manifest_lines = []
 
     for name in selected:
         if name not in reg:
@@ -321,9 +506,10 @@ def cmd_archive(args: argparse.Namespace) -> int:
         for src, suffixes, glob_pat in cfg["sources"]:
             if not src.exists():
                 continue
+            src_is_file = src.is_file()
             for fp in iter_matching_files(src, suffixes, glob_pat):
-                rel = fp.name if src.is_file() else fp.relative_to(src)
-                out_fp = agent_dir / src.name / rel if not src.is_file() else agent_dir / rel
+                rel = fp.name if src_is_file else fp.relative_to(src)
+                out_fp = agent_dir / src.name / rel if not src_is_file else agent_dir / rel
                 try:
                     if copy_if_newer(fp, out_fp):
                         agent_copied += 1
@@ -344,11 +530,34 @@ def cmd_archive(args: argparse.Namespace) -> int:
         if agent_copied:
             print(f"  OK {name}: archived/updated {agent_copied} file(s)")
 
-    for p in sorted(dest.rglob("*")):
-        if p.is_file() and p.name != "MANIFEST.sha256" and p.suffix in (".jsonl", ".json", ".txt", ".db"):
-            rel = p.relative_to(dest).as_posix()
-            st = p.stat()
-            manifest_lines.append(f"{st.st_size}\t{int(st.st_mtime)}\t{rel}")
+    manifest_entries: list[tuple[list[str], str]] = []
+    dest_str = str(dest)
+    manifest_suffixes = {".jsonl", ".json", ".txt", ".db"}
+    stack = [dest_str]
+    while stack:
+        cur = stack.pop()
+        try:
+            it = os.scandir(cur)
+        except OSError:
+            continue
+        with it:
+            for entry in it:
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(entry.path)
+                        continue
+                    name = entry.name
+                    if name == "MANIFEST.sha256" or os.path.splitext(name)[1] not in manifest_suffixes:
+                        continue
+                    if not entry.is_file(follow_symlinks=True):
+                        continue
+                    st = entry.stat(follow_symlinks=True)
+                except OSError:
+                    continue
+                rel = os.path.relpath(entry.path, dest_str).replace(os.sep, "/")
+                manifest_entries.append((rel.split("/"), f"{st.st_size}\t{int(st.st_mtime)}\t{rel}"))
+    manifest_entries.sort(key=lambda item: item[0])
+    manifest_lines = [line for _, line in manifest_entries]
     (dest / "MANIFEST.sha256").write_text("\n".join(manifest_lines) + "\n", encoding="utf-8")
 
     if args.remote:
@@ -751,44 +960,170 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
     return 0
 
 
+_SEARCH_CHUNK_BYTES = 512 * 1024
+
+
+def _record_matches(rec: dict, agent: str, terms: list[str]) -> bool:
+    if agent and rec.get("agent") != agent:
+        return False
+    hay = " ".join(
+        (
+            str(rec.get("agent", "")),
+            str(rec.get("session_id", "")),
+            str(rec.get("project", "")),
+            str(rec.get("first_prompt", "")),
+            " ".join(rec.get("recent_prompts", ())),
+            str(rec.get("source_relpath", "")),
+        )
+    ).lower()
+    return all(t in hay for t in terms)
+
+
+def _check_raw_search_line(
+    raw: bytes, agent: str, terms: list[str], limit: int, shown: list[dict]
+) -> int:
+    raw = raw.strip()
+    if not raw:
+        return 0
+    try:
+        rec = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return 0
+    if _record_matches(rec, agent, terms):
+        if len(shown) < limit:
+            shown.append(rec)
+        return 1
+    return 0
+
+
+def _search_digest(
+    digest: Path, query: str, agent: str, limit: int, chunk_bytes: int = _SEARCH_CHUNK_BYTES
+) -> tuple[int, list[dict]]:
+    terms = [t.lower() for t in query.split() if t.strip()]
+    terms_check = sorted(terms, key=len, reverse=True)
+    can_fast = (
+        bool(terms_check)
+        and limit >= 0
+        and all(all(0x20 <= ord(c) < 0x80 and c not in '"\\' for c in t) for t in terms_check)
+        and (not agent or all(0x20 <= ord(c) < 0x80 and c not in '"\\' for c in agent))
+    )
+    if not can_fast:
+        hits: list[dict] = []
+        with digest.open("r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if _record_matches(rec, agent, terms_check):
+                    hits.append(rec)
+        return len(hits), hits[:limit]
+
+    b_terms = [t.encode("ascii") for t in terms_check]
+    anchor = b_terms[0]
+    other_terms = b_terms[1:]
+    need_i_guard = any(b"i" in bt for bt in b_terms)
+    need_k_guard = any(b"k" in bt for bt in b_terms)
+    need_slash_guard = any(b"/" in bt for bt in b_terms) or (bool(agent) and "/" in agent)
+    need_null_guard = any(t in "none" for t in terms_check)
+    b_agent = json.dumps(agent, ensure_ascii=False).encode("ascii") if agent else b""
+
+    total_hits = 0
+    shown: list[dict] = []
+    carry = b""
+
+    with digest.open("rb") as f:
+        while True:
+            buf = f.read(chunk_bytes)
+            if not buf:
+                if carry:
+                    total_hits += _check_raw_search_line(carry, agent, terms_check, limit, shown)
+                break
+
+            start_off = 0
+            if carry:
+                nl = buf.find(b"\n")
+                if nl == -1:
+                    carry += buf
+                    continue
+                total_hits += _check_raw_search_line(carry + buf[:nl], agent, terms_check, limit, shown)
+                carry = b""
+                start_off = nl + 1
+
+            last_nl = buf.rfind(b"\n", start_off)
+            if last_nl == -1:
+                carry = buf[start_off:]
+                continue
+            end_off = last_nl + 1
+            carry = buf[end_off:]
+
+            needs_fallback = False
+            if b"\\" in buf:
+                if b"\\u" in buf or (need_slash_guard and b"\\/" in buf):
+                    needs_fallback = True
+            if not needs_fallback and (need_i_guard or need_k_guard) and not buf.isascii():
+                if (need_i_guard and b"\xc4\xb0" in buf) or (need_k_guard and b"\xe2\x84\xaa" in buf):
+                    needs_fallback = True
+            if not needs_fallback and need_null_guard and (b": null" in buf or b":null" in buf):
+                needs_fallback = True
+
+            if needs_fallback:
+                for raw_line in buf[start_off:end_off].split(b"\n"):
+                    total_hits += _check_raw_search_line(raw_line, agent, terms_check, limit, shown)
+                continue
+
+            buf_low = buf.lower()
+            find = buf_low.find
+            cursor = start_off
+            while cursor < end_off:
+                idx = find(anchor, cursor, end_off)
+                if idx == -1:
+                    break
+                ls = buf.rfind(b"\n", start_off, idx)
+                ls = start_off if ls == -1 else ls + 1
+                le = buf.find(b"\n", idx, end_off)
+                if le == -1:
+                    le = end_off
+                cursor = le + 1
+                raw = buf[ls:le]
+                if b_agent and b_agent not in raw:
+                    continue
+                if other_terms:
+                    low_line = buf_low[ls:le]
+                    matched = True
+                    for bt in other_terms:
+                        if bt not in low_line:
+                            matched = False
+                            break
+                    if not matched:
+                        continue
+                try:
+                    rec = json.loads(raw)
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    continue
+                if _record_matches(rec, agent, terms_check):
+                    total_hits += 1
+                    if len(shown) < limit:
+                        shown.append(rec)
+
+    return total_hits, shown
+
+
 def cmd_search(args: argparse.Namespace) -> int:
     digest = Path(args.synth).expanduser().resolve() / "digest.jsonl"
     if not digest.exists():
         print(f"ERROR: digest not found at {digest}. Run `synthesize` first.", file=sys.stderr)
         return 1
 
-    terms = [t.lower() for t in args.query.split() if t.strip()]
-    hits = []
-    with digest.open("r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if args.agent and rec.get("agent") != args.agent:
-                continue
-            hay = " ".join(
-                [
-                    str(rec.get("agent", "")),
-                    str(rec.get("session_id", "")),
-                    str(rec.get("project", "")),
-                    str(rec.get("first_prompt", "")),
-                    " ".join(rec.get("recent_prompts", [])),
-                    str(rec.get("source_relpath", "")),
-                ]
-            ).lower()
-            if all(t in hay for t in terms):
-                hits.append(rec)
-
-    shown = hits[: args.limit]
+    total_hits, shown = _search_digest(digest, args.query, args.agent, args.limit)
     if args.json:
         print(json.dumps(shown, indent=2, ensure_ascii=False))
         return 0
 
-    print(f"Found {len(hits)} matching session(s) for '{args.query}' (showing {len(shown)}):")
+    print(f"Found {total_hits} matching session(s) for '{args.query}' (showing {len(shown)}):")
     for r in shown:
         print(f"- [{r['date']}] {r['agent']} | {r['session_id']} | {r['first_prompt']}")
         print(f"    path: {r['source_relpath']}")
