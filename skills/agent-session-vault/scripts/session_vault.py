@@ -505,10 +505,20 @@ def _reset_dir(path: Path) -> None:
 
 
 def _safe_write(path: Path, root: Path, text: str, mode: str = "w") -> None:
-    """Write text under root, refusing symlinks and paths that escape root."""
+    """Write text under root, refusing symlinks (file or parent) and paths escaping root."""
+    root_res = root.resolve()
+    try:
+        rel = path.relative_to(root)
+    except ValueError:
+        raise ValueError(f"path escapes output dir: {path}") from None
     if path.is_symlink():
         raise ValueError(f"refusing to write through symlink: {path}")
-    if not path.resolve().is_relative_to(root.resolve()):
+    cur = root
+    for part in rel.parts[:-1]:
+        cur = cur / part
+        if cur.is_symlink():
+            raise ValueError(f"refusing to write through symlink dir: {cur}")
+    if not path.resolve().is_relative_to(root_res):
         raise ValueError(f"path escapes output dir: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open(mode, encoding="utf-8") as fh:

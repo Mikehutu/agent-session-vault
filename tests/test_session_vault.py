@@ -257,9 +257,11 @@ def test_project_slug_and_safe_slug_traversal_guard() -> None:
 
     assert sv.project_slug("/home/alice") == "home"
     assert sv.project_slug("/Users/bob") == "home"
+    assert sv.project_slug("/mnt/c/Users/alice") == "home"
     assert sv.project_slug("/workspace/demo app") == "demo-app"
     assert sv.safe_slug("../..") == "unknown"
     assert sv.safe_slug("..") == "unknown"
+    assert sv.safe_slug("a" * 63 + ".") == "a" * 63
 
 
 def test_symlinks_are_skipped_in_synthesize(tmp_path: Path) -> None:
@@ -331,6 +333,30 @@ def test_out_dir_symlink_is_refused(tmp_path: Path) -> None:
     )
     assert proc.returncode != 0
     assert "escapes output dir" in proc.stderr or "symlink" in proc.stderr
+    assert list(outside.iterdir()) == []
+
+
+def test_out_file_symlink_is_refused(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    sess = vault / "hermes" / "sessions"
+    sess.mkdir(parents=True)
+    (sess / "ok.json").write_text(
+        json.dumps({"messages": [{"role": "user", "content": "hello"}]}), encoding="utf-8"
+    )
+    out = tmp_path / "synth"
+    out.mkdir(parents=True)
+    target = tmp_path / "target.txt"
+    target.write_text("keep", encoding="utf-8")
+    (out / "digest.jsonl").symlink_to(target)
+
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPT), "synthesize", "--vault", str(vault), "--out", str(out), "--days", "0"],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode != 0
+    assert "symlink" in proc.stderr
+    assert target.read_text(encoding="utf-8") == "keep"
 
 
 def test_log_appends_and_search_matches_project(tmp_path: Path) -> None:
