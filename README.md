@@ -85,6 +85,33 @@ agent-session-vault install-cron
 agent-session-vault install-cron --apply
 ```
 
+4. Try the pipeline on synthetic data first (no personal files touched):
+
+```bash
+agent-session-vault synthesize --demo
+```
+
+Uses 2 fake sessions in `examples/sample-vault/` and prints the temp output directory.
+
+---
+
+## What `synthesize` writes
+
+```text
+<out>/
+  index.md                     # OKF v0.3 overview: daily links + agent/project tables
+  digest.jsonl                 # one redacted record per session (schema_version: 1, project)
+  log.md
+  by-day/YYYY-MM-DD.md         # canonical, append-only (one file per day)
+  by-day/index.md
+  by-agent/<agent>/index.md    # derived index — links only
+  by-project/<slug>/index.md   # derived index — links only
+```
+
+`by-day` is the canonical sort: one session → one date, deterministic, nothing rewritten when
+tags change. `by-agent` and `by-project` are regenerated views built from `digest.jsonl` — they
+link into `by-day/`, never copy transcript text.
+
 ---
 
 ## Why Use This? (6 High-Value Use Cases)
@@ -149,6 +176,10 @@ Before writing `INDEX.md`, `digest.jsonl`, or `by-day/*.md`, `synthesize` automa
 Because this repo ships a standard Agent Skill at [`skills/agent-session-vault/SKILL.md`](skills/agent-session-vault/SKILL.md), any compatible coding agent can run the entire workflow for you automatically after `./install.sh`. Just ask your agent:
 
 > *"Discover all AI coding agent sessions on this machine, archive them append-only, and synthesize the last 30 days into my Obsidian vault."*
+
+The repo-root [`AGENTS.md`](AGENTS.md) is the operating guide for that agent: the ordered loop
+(discover → archive → synthesize → search → cron), hard rules (append-only, local-only,
+redact-first) and the gates to check before it reports back.
 
 ---
 

@@ -15,6 +15,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -49,6 +50,49 @@ def redact(text: str, max_len: int = 280) -> str:
     if len(s) > max_len:
         s = s[: max_len - 1].rstrip() + "…"
     return s
+
+
+SCHEMA_VERSION = 1
+
+_PROJECT_KEYS = ("cwd", "working_directory", "project", "project_path", "repo_root", "workspace")
+
+
+def project_slug(project_path: str | None) -> str:
+    """Derive a short, filesystem-safe project slug for derived indexes."""
+    if not project_path:
+        return "unknown"
+    base = Path(project_path.rstrip("/")).name or "root"
+    slug = re.sub(r"[^a-zA-Z0-9._-]+", "-", base).strip("-").lower()
+    return (slug or "unknown")[:64]
+
+
+def project_from_obj(obj: object) -> str | None:
+    """Find a workspace/repo path hint in one parsed session record."""
+    if isinstance(obj, dict):
+        for key in _PROJECT_KEYS:
+            val = obj.get(key)
+            if isinstance(val, str) and val.strip().startswith("/"):
+                return val.strip()
+        for key in ("payload", "message", "data", "context"):
+            if key in obj:
+                found = project_from_obj(obj[key])
+                if found:
+                    return found
+    elif isinstance(obj, list):
+        for item in obj[:8]:
+            found = project_from_obj(item)
+            if found:
+                return found
+    return None
+
+
+def project_from_prompts(prompts: list[str]) -> str | None:
+    """Fallback: most agents print `Working repository: /path` in the first prompt."""
+    for text in prompts[:3]:
+        m = re.search(r"working repository:\s*`?(/[^\s`\"']+)", text, re.IGNORECASE)
+        if m:
+            return m.group(1).rstrip("/")
+    return None
 
 
 def iter_matching_files(
@@ -342,6 +386,7 @@ def parse_session_file(path: Path, agent: str, vault_root: Path) -> dict | None:
 
     prompts: list[str] = []
     msg_count = 0
+    project: str | None = None
 
     try:
         if path.suffix == ".jsonl":
@@ -351,18 +396,21 @@ def parse_session_file(path: Path, agent: str, vault_root: Path) -> dict | None:
                     if not line:
                         continue
                     msg_count += 1
+                    try:
+                        obj = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if project is None:
+                        project = project_from_obj(obj)
                     if len(prompts) < 12:
-                        try:
-                            obj = json.loads(line)
-                            for pr in extract_user_prompts_from_obj(obj):
-                                cleaned = redact(pr)
-                                if cleaned and (not prompts or prompts[-1] != cleaned):
-                                    prompts.append(cleaned)
-                        except json.JSONDecodeError:
-                            continue
+                        for pr in extract_user_prompts_from_obj(obj):
+                            cleaned = redact(pr)
+                            if cleaned and (not prompts or prompts[-1] != cleaned):
+                                prompts.append(cleaned)
         elif path.suffix == ".json":
             raw = path.read_text(encoding="utf-8", errors="ignore")
             obj = json.loads(raw)
+            project = project_from_obj(obj)
             extracted = extract_user_prompts_from_obj(obj)
             msg_count = (
                 len(obj.get("messages", []))
@@ -376,6 +424,9 @@ def parse_session_file(path: Path, agent: str, vault_root: Path) -> dict | None:
     except Exception:
         return None
 
+    if not project:
+        project = project_from_prompts(prompts)
+
     dt = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc)
     rel = path.relative_to(vault_root).as_posix()
     if path.name.startswith("transcript") and path.parent.name == "logs" and len(path.parents) >= 3:
@@ -385,10 +436,12 @@ def parse_session_file(path: Path, agent: str, vault_root: Path) -> dict | None:
     else:
         sess_id = path.stem
     return {
+        "schema_version": SCHEMA_VERSION,
         "agent": agent,
         "session_id": sess_id[:48],
         "date": dt.strftime("%Y-%m-%d"),
         "mtime_iso": dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "project": project_slug(project),
         "size_kib": round(st.st_size / 1024.0, 1),
         "records": msg_count,
         "first_prompt": prompts[0] if prompts else "(no extractable user prompt text)",
@@ -397,9 +450,45 @@ def parse_session_file(path: Path, agent: str, vault_root: Path) -> dict | None:
     }
 
 
+def _write_derived_index(dest: Path, label: str, items: list[dict], now_rfc3339: str) -> None:
+    """Write a derived index page (links to by-day files only; never copies text)."""
+    dest.mkdir(parents=True, exist_ok=True)
+    lines = [
+        "---",
+        "type: session-index",
+        f'title: "Session index — {label}"',
+        f'description: "Derived index for {label} (links to by-day files only)."',
+        "tags: [agent-sessions]",
+        "status: stable",
+        f'generated: {{ by: "process:agent-session-vault", at: "{now_rfc3339}" }}',
+        "---",
+        "",
+        f"# {label} — derived index",
+        "",
+        f"Sessions: **{len(items)}**",
+        "",
+        "| Date | Agent | Session |",
+        "|---|---|---|",
+    ]
+    for r in items:
+        lines.append(
+            f"| [{r['date']}](../../by-day/{r['date']}.md) | `{r['agent']}` | `{r['session_id']}` |"
+        )
+    (dest / "index.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
 def cmd_synthesize(args: argparse.Namespace) -> int:
-    vault = Path(args.vault).expanduser().resolve()
-    out_dir = Path(args.out).expanduser().resolve()
+    if getattr(args, "demo", False):
+        repo_root = Path(__file__).resolve().parents[3]
+        vault = (repo_root / "examples" / "sample-vault").resolve()
+        out_dir = (
+            Path(args.out).expanduser().resolve()
+            if getattr(args, "out", None)
+            else Path(tempfile.mkdtemp(prefix="asv-demo-")).resolve()
+        )
+    else:
+        vault = Path(args.vault).expanduser().resolve()
+        out_dir = Path(args.out or "~/backups/agent-sessions-synth").expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     by_day_dir = out_dir / "by-day"
     by_day_dir.mkdir(parents=True, exist_ok=True)
@@ -484,6 +573,9 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
     (by_day_dir / "index.md").write_text("\n".join(by_day_idx) + "\n", encoding="utf-8")
 
     # OKF v0.3 root index.md (WITH frontmatter per OKF §8.1)
+    by_agent: Counter[str] = Counter(r["agent"] for r in records)
+    now_iso = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    window_label = f"last {args.days} days" if args.days and args.days > 0 else "all archived time"
     root_idx = [
         "---",
         'okf_version: "0.3"',
@@ -493,6 +585,8 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
         "",
         "# Unified Agent Session Vault",
         "",
+        f"> Generated: **{now_iso}** · Scope: **{window_label}** · Total sessions: **{len(records)}** · Secrets & emails redacted.",
+        "",
         "## Daily Session Logs",
         "",
     ]
@@ -501,7 +595,6 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
         root_idx.append(
             f"* [Agent Sessions — {day}](by-day/{day}.md) - {len(items)} sessions across {day_agents}"
         )
-    (out_dir / "index.md").write_text("\n".join(root_idx) + "\n", encoding="utf-8")
 
     # OKF v0.3 root log.md (NO frontmatter per OKF §9)
     log_lines = [
@@ -512,23 +605,27 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
     ]
     (out_dir / "log.md").write_text("\n".join(log_lines) + "\n", encoding="utf-8")
 
-    by_agent = Counter(r["agent"] for r in records)
-    now_iso = datetime.now(tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    window_label = f"last {args.days} days" if args.days and args.days > 0 else "all archived time"
-    idx = [
-        "# Unified Agent Session Vault — Synthesized Index",
-        "",
-        f"> Generated: **{now_iso}** · Scope: **{window_label}** · Total sessions: **{len(records)}** · Secrets & emails redacted.",
-        "",
-        "## Sessions by Agent",
-        "",
-        "| Agent | Synthesized Sessions |",
-        "|---|---:|",
-    ]
-    for ag, cnt in by_agent.most_common():
-        idx.append(f"| `{ag}` | {cnt} |")
+    # Derived indexes — links only (regenerated from digest.jsonl; never copies of text)
+    by_agent_groups: dict[str, list[dict]] = defaultdict(list)
+    by_project_groups: dict[str, list[dict]] = defaultdict(list)
+    for r in records:
+        by_agent_groups[r["agent"]].append(r)
+        by_project_groups.setdefault(r.get("project", "unknown"), []).append(r)
 
-    idx += [
+    for ag, items in sorted(by_agent_groups.items()):
+        _write_derived_index(out_dir / "by-agent" / ag, f"agent: {ag}", items, now_rfc3339)
+    for proj, items in sorted(by_project_groups.items()):
+        _write_derived_index(out_dir / "by-project" / proj, f"project: {proj}", items, now_rfc3339)
+
+    root_idx += ["", "## Sessions by Agent", "", "| Agent | Sessions | Derived index |", "|---|---:|---|"]
+    for ag, cnt in by_agent.most_common():
+        root_idx.append(f"| `{ag}` | {cnt} | [by-agent/{ag}/index.md](by-agent/{ag}/index.md) |")
+
+    root_idx += ["", "## Sessions by Project", "", "| Project | Sessions | Derived index |", "|---|---:|---|"]
+    for proj, items in sorted(by_project_groups.items()):
+        root_idx.append(f"| `{proj}` | {len(items)} | [by-project/{proj}/index.md](by-project/{proj}/index.md) |")
+
+    root_idx += [
         "",
         "## Recent Cross-Agent Activity (Latest 30)",
         "",
@@ -537,12 +634,17 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
     ]
     for r in records[:30]:
         safe_prompt = r["first_prompt"].replace("|", "\\|")
-        idx.append(f"| [{r['date']}](by-day/{r['date']}.md) | `{r['agent']}` | `{r['session_id']}` | {safe_prompt} |")
+        root_idx.append(
+            f"| [{r['date']}](by-day/{r['date']}.md) | `{r['agent']}` | `{r['session_id']}` | {safe_prompt} |"
+        )
+
+    (out_dir / "index.md").write_text("\n".join(root_idx) + "\n", encoding="utf-8")
 
     print(f"Synthesized {len(records)} sessions across {len(by_agent)} agents into {out_dir}")
     print(f"  - {out_dir / 'index.md'}")
     print(f"  - {digest_path}")
     print(f"  - {len(grouped)} daily files in {by_day_dir}")
+    print(f"  - {len(by_agent_groups)} agent indexes, {len(by_project_groups)} project index(es) (derived, links only)")
     return 0
 
 
@@ -638,8 +740,9 @@ def main() -> int:
 
     p_syn = sub.add_parser("synthesize", help="Redact and synthesize archived sessions into INDEX.md + digest.jsonl")
     p_syn.add_argument("--vault", default="~/backups/agent-sessions", help="Archived vault directory")
-    p_syn.add_argument("--out", default="~/backups/agent-sessions-synth", help="Synthesized output directory")
+    p_syn.add_argument("--out", default=None, help="Synthesized output directory (default: ~/backups/agent-sessions-synth)")
     p_syn.add_argument("--days", type=int, default=30, help="Lookback window in days (0 = all time)")
+    p_syn.add_argument("--demo", action="store_true", help="Synthesize the bundled examples/sample-vault (no personal data)")
     p_syn.set_defaults(func=cmd_synthesize)
 
     p_srch = sub.add_parser("search", help="Search synthesized cross-agent sessions instantly offline")

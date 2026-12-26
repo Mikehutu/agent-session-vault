@@ -1,0 +1,2 @@
+{"type":"response_item","payload":{"role":"user","cwd":"/workspace/demo-docs","content":[{"type":"input_text","text":"Turn the demo-docs FAQ into a static site."}]}}
+{"type":"response_item","payload":{"role":"assistant","content":[{"type":"input_text","text":"I will list the FAQ pages first."}]}}

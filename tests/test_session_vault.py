@@ -125,7 +125,7 @@ def test_synthesize_redaction_and_cross_agent_search(tmp_path: Path) -> None:
         json.dumps(
             {
                 "type": "USER_INPUT",
-                "content": "Configure docker sandbox with password=TopSecret42 token ghp_1234567890abcdefghij123456 email user@corp.test",
+                "content": "Working repository: `/workspace/demo-app` — Configure docker sandbox with password=TopSecret42 token ghp_ABCDEF1234567890abcdef1234567890abcd email user@corp.test",
             }
         )
         + "\n",
@@ -155,11 +155,20 @@ def test_synthesize_redaction_and_cross_agent_search(tmp_path: Path) -> None:
     assert "abcdef12-3456-7890-abcd-ef1234567890" in day_files[0].read_text(encoding="utf-8")
 
     # Zero unredacted secrets or emails
-    for secret in ("TopSecret42", "ghp_1234567890abcdefghij123456", "user@corp.test"):
+    for secret in ("TopSecret42", "ghp_ABCDEF1234567890abcdef1234567890abcd", "user@corp.test"):
         assert secret not in index_md and secret not in digest_txt
     assert "[REDACTED]" in digest_txt
     assert "[REDACTED_TOKEN]" in digest_txt
     assert "[REDACTED_EMAIL]" in digest_txt
+
+    # Derived indexes (links only) + digest schema
+    first_rec = json.loads(digest_txt.splitlines()[0])
+    assert first_rec["schema_version"] == 1
+    assert first_rec["project"] == "demo-app"
+    assert (synth / "by-agent" / "antigravity-cli" / "index.md").is_file()
+    proj_idx = synth / "by-project" / "demo-app" / "index.md"
+    assert proj_idx.is_file()
+    assert "../../by-day/" in proj_idx.read_text(encoding="utf-8")
 
     # Cross-agent search
     srch = run_cli("search", "docker sandbox", "--synth", str(synth), "--json")
@@ -199,3 +208,13 @@ def test_skill_wiring_and_zero_personal_leaks() -> None:
             m = pat.search(txt)
             assert m is None, f"Leaked {label} '{m.group(0)}' in {p}"
 
+
+
+def test_demo_mode_uses_bundled_sample_vault(tmp_path: Path) -> None:
+    out = tmp_path / "demo-out"
+    res = run_cli("synthesize", "--demo", "--out", str(out), "--days", "0")
+    assert "Synthesized 2 sessions" in res.stdout
+    assert (out / "by-day" / "index.md").is_file()
+    assert (out / "by-agent" / "codex" / "index.md").is_file()
+    assert (out / "by-project" / "demo-docs" / "index.md").is_file()
+    assert (out / "digest.jsonl").is_file()

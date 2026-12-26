@@ -51,9 +51,16 @@ python3 scripts/session_vault.py synthesize \
   --days 30
 ```
 
-Pass `--days 0` to synthesize all archived history regardless of age.
+Pass `--days 0` to synthesize all archived history regardless of age. No archive yet?
+`synthesize --demo` runs the whole pipeline on the bundled synthetic `examples/sample-vault/`.
 
-**Gate 2:** `INDEX.md`, `digest.jsonl`, and `by-day/*.md` exist with zero unredacted secret tokens (`sk-`, `ghp_`, `AIza`, `password=`, `api_key=`).
+**Gate 2:** `index.md`, `digest.jsonl`, `by-day/*.md`, `by-agent/*/index.md`,
+`by-project/*/index.md` exist with zero unredacted secret tokens (`sk-`, `ghp_`, `AIza`,
+`password=`, `api_key=`).
+
+Layout: `by-day/YYYY-MM-DD.md` is canonical and append-only. `by-agent/` and `by-project/` are
+derived views (links only, rebuilt from `digest.jsonl`). Each digest line has `schema_version: 1`
+and a `project` slug.
 
 ### Step 4 — Search Across All Agents Instantly
 
