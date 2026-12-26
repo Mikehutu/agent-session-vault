@@ -54,6 +54,10 @@ def redact(text: str, max_len: int = 280) -> str:
 
 SCHEMA_VERSION = 1
 
+
+class UnsafePathError(ValueError):
+    """Raised when an output path would follow a symlink or escape the output dir."""
+
 _PROJECT_KEYS = ("cwd", "working_directory", "project", "project_path", "repo_root", "workspace")
 _MAX_PROJECT_DEPTH = 8
 
@@ -510,16 +514,16 @@ def _safe_write(path: Path, root: Path, text: str, mode: str = "w") -> None:
     try:
         rel = path.relative_to(root)
     except ValueError:
-        raise ValueError(f"path escapes output dir: {path}") from None
+        raise UnsafePathError(f"path escapes output dir: {path}") from None
     if path.is_symlink():
-        raise ValueError(f"refusing to write through symlink: {path}")
+        raise UnsafePathError(f"refusing to write through symlink: {path}")
     cur = root
     for part in rel.parts[:-1]:
         cur = cur / part
         if cur.is_symlink():
-            raise ValueError(f"refusing to write through symlink dir: {cur}")
+            raise UnsafePathError(f"refusing to write through symlink dir: {cur}")
     if not path.resolve().is_relative_to(root_res):
-        raise ValueError(f"path escapes output dir: {path}")
+        raise UnsafePathError(f"path escapes output dir: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open(mode, encoding="utf-8") as fh:
         fh.write(text)
@@ -863,7 +867,11 @@ def main() -> int:
     p_cron.set_defaults(func=cmd_install_cron)
 
     args = ap.parse_args()
-    return args.func(args)
+    try:
+        return args.func(args)
+    except UnsafePathError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
 
 
 if __name__ == "__main__":
