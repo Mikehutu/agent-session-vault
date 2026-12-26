@@ -8,3 +8,6 @@ __pycache__/
 vault/
 synth/
 backups/
+
+# bundled sample vault fixtures (not a real vault)
+!examples/sample-vault/**/*.jsonl
