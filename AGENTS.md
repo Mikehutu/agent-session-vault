@@ -6,7 +6,7 @@ without losing a single transcript.
 
 ## Loop (in order)
 
-1. Read `skills/agent-session-vault/SKILL.md` and `references/agent-paths-and-privacy.md`.
+1. Read `skills/agent-session-vault/SKILL.md` and `skills/agent-session-vault/references/agent-paths-and-privacy.md`.
 2. **Discover** (read-only):
    `python3 skills/agent-session-vault/scripts/session_vault.py discover --json`
    → which agents exist, how big their stores are, pruning risk. Show the user the table.

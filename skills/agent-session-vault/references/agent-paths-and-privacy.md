@@ -27,7 +27,7 @@ Before uninstalling any AI coding agent:
 
 ## 3. Secret & PII Redaction in `synthesize`
 
-The synthesizer scrubs extracted snippets before writing `INDEX.md`, `digest.jsonl`, or `by-day/*.md`:
+The synthesizer scrubs extracted snippets before writing `index.md`, `digest.jsonl`, or `by-day/*.md`:
 - Key/value assignments (`api_key`, `access_token`, `refresh_token`, `secret`, `password`, `bearer`)
 - Provider key prefixes (`sk-`, `ghp_`, `gho_`, `github_pat_`, `AIza`, `hf_`, `xoxb-`, `xoxp-`)
 - Email addresses and 40+ character hex tokens

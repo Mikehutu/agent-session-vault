@@ -42,7 +42,7 @@ Optional flags:
 
 ### Step 3 — Redact & Synthesize All Agents Into One Place
 
-Turn raw multi-agent JSON/JSONL transcripts into one unified, redacted, human- and LLM-searchable knowledge folder (`INDEX.md`, `digest.jsonl`, and `by-day/YYYY-MM-DD.md`):
+Turn raw multi-agent JSON/JSONL transcripts into one unified, redacted, human- and LLM-searchable knowledge folder (`index.md`, `digest.jsonl`, and `by-day/YYYY-MM-DD.md`):
 
 ```bash
 python3 scripts/session_vault.py synthesize \

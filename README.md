@@ -14,7 +14,7 @@ Think of `agent-session-vault` as a **flight data recorder (black box)** for eve
 
 1. **Append-only backup:** Normal sync tools delete old backup files when the source disappears. `agent-session-vault` **never deletes** from your vault. Even if an agent wipes 30-day-old chats — or you uninstall that agent completely — your vault keeps every transcript forever.
 2. **Safe database snapshots:** Copying an open SQLite database with `cp` can corrupt it. `agent-session-vault` uses Python's online `sqlite3.backup()` API so live agent databases stay safe.
-3. **One clean, redacted index:** Raw agent logs are noisy, huge, and full of accidental secrets. `agent-session-vault synthesize` automatically **redacts API keys, tokens, passwords, and emails**, then turns 10 different agent formats into one clean `INDEX.md`, `digest.jsonl`, and daily `by-day/YYYY-MM-DD.md` notes you can search in 0.1 seconds.
+3. **One clean, redacted index:** Raw agent logs are noisy, huge, and full of accidental secrets. `agent-session-vault synthesize` automatically **redacts API keys, tokens, passwords, and emails**, then turns 10 different agent formats into one clean `index.md`, `digest.jsonl`, and daily `by-day/YYYY-MM-DD.md` notes you can search in 0.1 seconds.
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────┐
@@ -35,7 +35,7 @@ Think of `agent-session-vault` as a **flight data recorder (black box)** for eve
                                      ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
 │  Unified Searchable Knowledge Vault  (~/backups/agent-sessions-synth)   │
-│  • INDEX.md          (cross-agent overview + latest activity table)     │
+│  • index.md          (cross-agent overview + latest activity table)     │
 │  • digest.jsonl      (structured JSONL ready for search / local RAG)    │
 │  • by-day/*.md       (chronological daily journal across all agents)    │
 └─────────────────────────────────────────────────────────────────────────┘
@@ -68,7 +68,7 @@ agent-session-vault discover
 # 2. Back up all sessions append-only into ~/backups/agent-sessions
 agent-session-vault archive
 
-# 3. Redact secrets and synthesize into INDEX.md + digest.jsonl + by-day/*.md
+# 3. Redact secrets and synthesize into index.md + digest.jsonl + by-day/*.md
 agent-session-vault synthesize --days 0
 
 # 4. Search across ALL agents instantly offline
@@ -132,10 +132,10 @@ Pick the storage strategy that fits your workflow and privacy bar:
 | Destination | What to Store | Command / Setup | Best For |
 |---|---|---|---|
 | **Local Workstation** *(default)* | Raw vault (`0700`) + synthesized vault | `agent-session-vault archive --dest ~/backups/agent-sessions` | Fast daily search, zero setup |
-| **Obsidian Vault** | Synthesized `INDEX.md` + `by-day/*.md` | `agent-session-vault synthesize --out ~/Obsidian/Agent-Vault --days 0` | Visual daily notes, tags, backlinks, personal knowledge base |
+| **Obsidian Vault** | Synthesized `index.md` + `by-day/*.md` | `agent-session-vault synthesize --out ~/Obsidian/Agent-Vault --days 0` | Visual daily notes, tags, backlinks, personal knowledge base |
 | **Home Server / NAS (Local LAN)** | Raw vault mirrored over SSH (no cloud) | `agent-session-vault archive --remote user@nas:/backups/agent-sessions` | Survives laptop theft or SSD failure with zero cloud exposure |
 | **Syncthing (Encrypted P2P)** | Synthesized folder synced across devices | Sync `~/backups/agent-sessions-synth` between laptop & desktop | Multi-machine developers avoiding cloud drives |
-| **Private Git Repo** | **Redacted** `synth/` folder ONLY | Commit `INDEX.md` + `by-day/*.md` (never raw transcripts!) | Lightweight versioned engineering journal |
+| **Private Git Repo** | **Redacted** `synth/` folder ONLY | Commit `index.md` + `by-day/*.md` (never raw transcripts!) | Lightweight versioned engineering journal |
 | **Local RAG / Vector DB** | Redacted `digest.jsonl` | Ingest `digest.jsonl` into local Qdrant / Chroma / SQLite-FTS | Semantic recall across months of cross-agent work |
 
 > **Security Rule:** Keep the **raw vault** (`~/backups/agent-sessions`, chmod `0700`) strictly local or on an encrypted private LAN/NAS backup — never push raw transcripts to a public repository. Share or index only the **redacted synthesized output** after reviewing it.
@@ -163,7 +163,7 @@ Pick the storage strategy that fits your workflow and privacy bar:
 
 ## Built-In Secret & PII Redaction
 
-Before writing `INDEX.md`, `digest.jsonl`, or `by-day/*.md`, `synthesize` automatically masks:
+Before writing `index.md`, `digest.jsonl`, or `by-day/*.md`, `synthesize` automatically masks:
 - Key/value secrets: `api_key=...`, `access_token=...`, `refresh_token=...`, `secret=...`, `password=...`, `bearer ...`
 - Provider tokens: `sk-...`, `ghp_...`, `gho_...`, `github_pat_...`, `AIza...`, `hf_...`, `xoxb-...`, `xoxp-...`
 - Email addresses (`[REDACTED_EMAIL]`)

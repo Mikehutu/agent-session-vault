@@ -10,6 +10,8 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = REPO_ROOT / "skills" / "agent-session-vault" / "scripts" / "session_vault.py"
 
+FAKE_GH_TOKEN = "ghp_" + "1234567890abcdef123456"
+
 
 def run_cli(*args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
@@ -125,7 +127,7 @@ def test_synthesize_redaction_and_cross_agent_search(tmp_path: Path) -> None:
         json.dumps(
             {
                 "type": "USER_INPUT",
-                "content": "Working repository: `/workspace/demo-app` — Configure docker sandbox with password=TopSecret42 token ghp_ABCDEF1234567890abcdef1234567890abcd email user@corp.test",
+                "content": f"Working repository: `/workspace/demo-app` — Configure docker sandbox with password=TopSecret42 token {FAKE_GH_TOKEN} email user@corp.test",
             }
         )
         + "\n",
@@ -155,20 +157,31 @@ def test_synthesize_redaction_and_cross_agent_search(tmp_path: Path) -> None:
     assert "abcdef12-3456-7890-abcd-ef1234567890" in day_files[0].read_text(encoding="utf-8")
 
     # Zero unredacted secrets or emails
-    for secret in ("TopSecret42", "ghp_ABCDEF1234567890abcdef1234567890abcd", "user@corp.test"):
+    for secret in ("TopSecret42", FAKE_GH_TOKEN, "user@corp.test"):
         assert secret not in index_md and secret not in digest_txt
     assert "[REDACTED]" in digest_txt
     assert "[REDACTED_TOKEN]" in digest_txt
     assert "[REDACTED_EMAIL]" in digest_txt
 
     # Derived indexes (links only) + digest schema
-    first_rec = json.loads(digest_txt.splitlines()[0])
-    assert first_rec["schema_version"] == 1
-    assert first_rec["project"] == "demo-app"
+    import re as _re
+
+    recs = {}
+    for line in digest_txt.splitlines():
+        if line.strip():
+            rec = json.loads(line)
+            recs[rec["agent"]] = rec
+    assert recs["antigravity-cli"]["schema_version"] == 1
+    assert recs["antigravity-cli"]["project"] == "demo-app"
+    assert recs["codex"]["project"] == "unknown"
     assert (synth / "by-agent" / "antigravity-cli" / "index.md").is_file()
     proj_idx = synth / "by-project" / "demo-app" / "index.md"
     assert proj_idx.is_file()
-    assert "../../by-day/" in proj_idx.read_text(encoding="utf-8")
+    proj_txt = proj_idx.read_text(encoding="utf-8")
+    assert "../../by-day/" in proj_txt
+    assert "docker sandbox" not in proj_txt  # links only, no copied prompt text
+    links = _re.findall(r"\]\(([^)]+)\)", proj_txt)
+    assert links and all((proj_idx.parent / l).resolve().is_file() for l in links)
 
     # Cross-agent search
     srch = run_cli("search", "docker sandbox", "--synth", str(synth), "--json")
@@ -210,11 +223,87 @@ def test_skill_wiring_and_zero_personal_leaks() -> None:
 
 
 
-def test_demo_mode_uses_bundled_sample_vault(tmp_path: Path) -> None:
-    out = tmp_path / "demo-out"
-    res = run_cli("synthesize", "--demo", "--out", str(out), "--days", "0")
+def test_demo_mode_uses_bundled_sample_vault() -> None:
+    import re as _re
+    import shutil
+
+    # bare --demo: no --out, no --days -> must use all sample sessions (day filter off)
+    res = run_cli("synthesize", "--demo")
     assert "Synthesized 2 sessions" in res.stdout
-    assert (out / "by-day" / "index.md").is_file()
-    assert (out / "by-agent" / "codex" / "index.md").is_file()
-    assert (out / "by-project" / "demo-docs" / "index.md").is_file()
-    assert (out / "digest.jsonl").is_file()
+    m = _re.search(r"into (.+)$", res.stdout, _re.M)
+    assert m, res.stdout
+    out = Path(m.group(1).strip())
+    try:
+        assert (out / "by-day" / "index.md").is_file()
+        assert (out / "by-agent" / "codex" / "index.md").is_file()
+        assert (out / "by-project" / "demo-docs" / "index.md").is_file()
+        assert (out / "digest.jsonl").is_file()
+    finally:
+        shutil.rmtree(out, ignore_errors=True)
+
+
+def test_project_slug_and_safe_slug_traversal_guard() -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("session_vault", SCRIPT)
+    sv = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sv)
+
+    for bad in ("/workspace/..", "/workspace/.", "/", "", None, "/a/.b/..", "/x/..!"):
+        slug = sv.project_slug(bad)
+        assert slug not in ("", ".", ".."), (bad, slug)
+        assert "/" not in slug and "\\" not in slug
+
+    assert sv.project_slug("/home/alice") == "home"
+    assert sv.project_slug("/Users/bob") == "home"
+    assert sv.project_slug("/workspace/demo app") == "demo-app"
+    assert sv.safe_slug("../..") == "unknown"
+    assert sv.safe_slug("..") == "unknown"
+
+
+def test_symlinks_are_skipped_in_synthesize(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    sess = vault / "hermes" / "sessions"
+    sess.mkdir(parents=True)
+    outside = tmp_path / "outside.jsonl"
+    outside.write_text(
+        json.dumps({"messages": [{"role": "user", "content": "OUTSIDE_SECRET_MARKER"}]}) + "\n",
+        encoding="utf-8",
+    )
+    (sess / "ok.json").write_text(
+        json.dumps({"messages": [{"role": "user", "content": "inside ok"}]}), encoding="utf-8"
+    )
+    (sess / "link.jsonl").symlink_to(outside)
+
+    out = tmp_path / "synth"
+    run_cli("synthesize", "--vault", str(vault), "--out", str(out), "--days", "0")
+    dig = (out / "digest.jsonl").read_text(encoding="utf-8")
+    assert "OUTSIDE_SECRET_MARKER" not in dig
+    assert "inside ok" in dig
+
+
+def test_derived_views_are_rebuilt_each_run(tmp_path: Path) -> None:
+    import os
+    import time
+
+    vault = tmp_path / "vault"
+    sess = vault / "hermes" / "sessions"
+    sess.mkdir(parents=True)
+    old = sess / "old.json"
+    old.write_text(
+        json.dumps({"messages": [{"role": "user", "content": "old project work"}], "cwd": "/workspace/oldproj"}),
+        encoding="utf-8",
+    )
+    t = time.time() - 60 * 60 * 24 * 90
+    os.utime(old, (t, t))
+    (sess / "new.json").write_text(
+        json.dumps({"messages": [{"role": "user", "content": "new project work"}], "cwd": "/workspace/newproj"}),
+        encoding="utf-8",
+    )
+
+    out = tmp_path / "synth"
+    run_cli("synthesize", "--vault", str(vault), "--out", str(out), "--days", "0")
+    assert (out / "by-project" / "oldproj" / "index.md").is_file()
+    run_cli("synthesize", "--vault", str(vault), "--out", str(out), "--days", "1")
+    assert not (out / "by-project" / "oldproj").exists()
+    assert (out / "by-project" / "newproj").is_dir()
