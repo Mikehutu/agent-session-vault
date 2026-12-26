@@ -238,6 +238,7 @@ def test_demo_mode_uses_bundled_sample_vault() -> None:
         assert (out / "by-agent" / "codex" / "index.md").is_file()
         assert (out / "by-project" / "demo-docs" / "index.md").is_file()
         assert (out / "digest.jsonl").is_file()
+        assert "all archived time" in (out / "index.md").read_text(encoding="utf-8")
     finally:
         shutil.rmtree(out, ignore_errors=True)
 
@@ -307,3 +308,68 @@ def test_derived_views_are_rebuilt_each_run(tmp_path: Path) -> None:
     run_cli("synthesize", "--vault", str(vault), "--out", str(out), "--days", "1")
     assert not (out / "by-project" / "oldproj").exists()
     assert (out / "by-project" / "newproj").is_dir()
+
+
+def test_out_dir_symlink_is_refused(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    sess = vault / "hermes" / "sessions"
+    sess.mkdir(parents=True)
+    (sess / "ok.json").write_text(
+        json.dumps({"messages": [{"role": "user", "content": "hello"}]}), encoding="utf-8"
+    )
+    out = tmp_path / "synth"
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (out / "by-day").mkdir(parents=True)
+    (out / "by-day").rmdir()
+    (out / "by-day").symlink_to(outside)
+
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPT), "synthesize", "--vault", str(vault), "--out", str(out), "--days", "0"],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode != 0
+    assert "escapes output dir" in proc.stderr or "symlink" in proc.stderr
+
+
+def test_log_appends_and_search_matches_project(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    sess = vault / "hermes" / "sessions"
+    sess.mkdir(parents=True)
+    (sess / "a.json").write_text(
+        json.dumps({"messages": [{"role": "user", "content": "alpha"}], "cwd": "/workspace/alphaproj"}),
+        encoding="utf-8",
+    )
+    out = tmp_path / "synth"
+    run_cli("synthesize", "--vault", str(vault), "--out", str(out), "--days", "0")
+    run_cli("synthesize", "--vault", str(vault), "--out", str(out), "--days", "0")
+    log = (out / "log.md").read_text(encoding="utf-8")
+    assert log.count("**Synthesis**") == 2
+    srch = run_cli("search", "alphaproj", "--synth", str(out), "--json")
+    assert len(json.loads(srch.stdout)) == 1
+
+
+def test_agent_slug_collision_keeps_all_sessions(tmp_path: Path) -> None:
+    vault = tmp_path / "vault"
+    for name in ("Codex", "codex"):
+        d = vault / name / "sessions"
+        d.mkdir(parents=True)
+        (d / f"{name}.json").write_text(
+            json.dumps({"messages": [{"role": "user", "content": f"work in {name}"}]}), encoding="utf-8"
+        )
+    out = tmp_path / "synth"
+    run_cli("synthesize", "--vault", str(vault), "--out", str(out), "--days", "0")
+    dirs = sorted(p.name for p in (out / "by-agent").iterdir() if p.is_dir())
+    assert dirs == ["codex", "codex-2"]
+    assert (out / "by-agent" / "codex" / "index.md").is_file()
+    assert (out / "by-agent" / "codex-2" / "index.md").is_file()
+
+
+def test_markdown_escaping_of_adversarial_cells() -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("session_vault", SCRIPT)
+    sv = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sv)
+    assert sv._md_cell("a|b`c") == "a\\|b'c"

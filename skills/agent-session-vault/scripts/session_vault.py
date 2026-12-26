@@ -62,10 +62,26 @@ def safe_slug(text: object, fallback: str = "unknown") -> str:
     """Make a short, filesystem-safe, traversal-proof slug (never '', '.' or '..')."""
     if text is None:
         return fallback
-    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", str(text)).strip(".-").lower()
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", str(text)).lower()[:64].strip(".-")
     if not slug or slug in (".", ".."):
         return fallback
-    return slug[:64]
+    return slug
+
+
+def _slug_map(keys: list[str]) -> dict[str, str]:
+    """Map each key to a unique directory slug (disambiguate on collision)."""
+    out: dict[str, str] = {}
+    used: set[str] = set()
+    for key in keys:
+        base = safe_slug(key)
+        slug = base
+        n = 2
+        while slug in used:
+            slug = f"{base[:56]}-{n}"
+            n += 1
+        used.add(slug)
+        out[key] = slug
+    return out
 
 
 def project_slug(project_path: str | None) -> str:
@@ -73,8 +89,11 @@ def project_slug(project_path: str | None) -> str:
     if not project_path:
         return "unknown"
     p = Path(project_path.rstrip("/"))
-    if len(p.parts) == 3 and p.parts[1] in ("home", "Users"):
+    parts = p.parts
+    if len(parts) == 3 and parts[1].lower() in ("home", "users"):
         return "home"  # never put the OS username into a folder name
+    if len(parts) == 5 and parts[1] == "mnt" and parts[3].lower() == "users":
+        return "home"  # WSL /mnt/c/Users/<name>
     if not p.name:
         return "unknown"
     return safe_slug(p.name)
@@ -407,18 +426,22 @@ def parse_session_file(path: Path, agent: str, vault_root: Path) -> dict | None:
     try:
         if path.suffix == ".jsonl":
             with path.open("r", encoding="utf-8", errors="ignore") as f:
-                for line in f:
+                for idx, line in enumerate(f):
                     line = line.strip()
                     if not line:
                         continue
                     msg_count += 1
+                    need_prompts = len(prompts) < 12
+                    need_project = project is None and idx < 200
+                    if not (need_prompts or need_project):
+                        continue
                     try:
                         obj = json.loads(line)
                     except json.JSONDecodeError:
                         continue
                     if project is None:
                         project = project_from_obj(obj)
-                    if len(prompts) < 12:
+                    if need_prompts:
                         for pr in extract_user_prompts_from_obj(obj):
                             cleaned = redact(pr)
                             if cleaned and (not prompts or prompts[-1] != cleaned):
@@ -481,17 +504,19 @@ def _reset_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
 
 
+def _safe_write(path: Path, root: Path, text: str, mode: str = "w") -> None:
+    """Write text under root, refusing symlinks and paths that escape root."""
+    if path.is_symlink():
+        raise ValueError(f"refusing to write through symlink: {path}")
+    if not path.resolve().is_relative_to(root.resolve()):
+        raise ValueError(f"path escapes output dir: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open(mode, encoding="utf-8") as fh:
+        fh.write(text)
+
+
 def _write_derived_index(dest: Path, root: Path, label: str, items: list[dict]) -> None:
     """Write a derived index page (links to by-day files only; never copies text)."""
-    root_res = root.resolve()
-    if dest.is_symlink():
-        raise ValueError(f"refusing to write through symlink: {dest}")
-    if not dest.resolve().is_relative_to(root_res):
-        raise ValueError(f"derived index escapes output dir: {dest}")
-    dest.mkdir(parents=True, exist_ok=True)
-    target = dest / "index.md"
-    if target.is_symlink():
-        raise ValueError(f"refusing to write through symlink: {target}")
     lines = [
         f"# {label} — derived index",
         "",
@@ -504,16 +529,20 @@ def _write_derived_index(dest: Path, root: Path, label: str, items: list[dict]) 
         lines.append(
             f"| [{r['date']}](../../by-day/{r['date']}.md) | `{_md_cell(r['agent'])}` | `{_md_cell(r['session_id'])}` |"
         )
-    target.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    _safe_write(dest / "index.md", root, "\n".join(lines) + "\n")
 
 
 def cmd_synthesize(args: argparse.Namespace) -> int:
     demo = bool(getattr(args, "demo", False))
     if demo:
         here = Path(__file__).resolve()
-        repo_root = here.parents[3] if len(here.parents) > 3 else None
-        sample = (repo_root / "examples" / "sample-vault") if repo_root else None
-        if sample is None or not sample.is_dir():
+        sample = None
+        for parent in here.parents:
+            cand = parent / "examples" / "sample-vault"
+            if cand.is_dir():
+                sample = cand
+                break
+        if sample is None:
             print("ERROR: bundled sample vault not found (examples/sample-vault).", file=sys.stderr)
             return 1
         vault = sample.resolve()
@@ -541,7 +570,11 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
 
     cutoff_ts = 0.0
     if days and days > 0:
-        cutoff_ts = (datetime.now(tz=timezone.utc) - timedelta(days=days)).timestamp()
+        # snap to UTC midnight so a boundary day is always complete (no partial-day rewrite)
+        boundary = (datetime.now(tz=timezone.utc) - timedelta(days=days)).replace(
+            hour=0, minute=0, second=0, microsecond=0
+        )
+        cutoff_ts = boundary.timestamp()
 
     records: list[dict] = []
     vault_res = vault.resolve()
@@ -568,9 +601,8 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
     records.sort(key=lambda r: r["mtime_iso"], reverse=True)
 
     digest_path = out_dir / "digest.jsonl"
-    with digest_path.open("w", encoding="utf-8") as f:
-        for r in records:
-            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+    digest_text = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records)
+    _safe_write(digest_path, out_dir, digest_text)
 
     grouped: dict[str, list[dict]] = defaultdict(list)
     for r in records:
@@ -606,18 +638,18 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
             lines.append(f"- **First prompt:** {r['first_prompt']}")
             if len(r["recent_prompts"]) > 1:
                 lines.append(f"- **Later prompt:** {r['recent_prompts'][-1]}")
-            lines.append(f"- **Vault path:** `{r['source_relpath']}`")
+            lines.append(f"- **Vault path:** `{_md_cell(r['source_relpath'])}`")
             lines.append("")
-        (by_day_dir / f"{day}.md").write_text("\n".join(lines), encoding="utf-8")
+        _safe_write(by_day_dir / f"{day}.md", out_dir, "\n".join(lines))
 
     # OKF v0.3 subdirectory index.md (NO frontmatter per OKF §8)
     by_day_idx = ["# Daily Session Logs", ""]
     for day, items in sorted(grouped.items(), reverse=True):
-        day_agents = ", ".join(sorted({r["agent"] for r in items}))
+        day_agents = ", ".join(sorted({_md_cell(r["agent"]) for r in items}))
         by_day_idx.append(
             f"* [Agent Sessions — {day}]({day}.md) - {len(items)} sessions across {day_agents}"
         )
-    (by_day_dir / "index.md").write_text("\n".join(by_day_idx) + "\n", encoding="utf-8")
+    _safe_write(by_day_dir / "index.md", out_dir, "\n".join(by_day_idx) + "\n")
 
     # OKF v0.3 root index.md (WITH frontmatter per OKF §8.1)
     by_agent: Counter[str] = Counter(r["agent"] for r in records)
@@ -638,7 +670,7 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
         "",
     ]
     for day, items in sorted(grouped.items(), reverse=True):
-        day_agents = ", ".join(sorted({r["agent"] for r in items}))
+        day_agents = ", ".join(sorted({_md_cell(r["agent"]) for r in items}))
         root_idx.append(
             f"* [Agent Sessions — {day}](by-day/{day}.md) - {len(items)} sessions across {day_agents}"
         )
@@ -646,12 +678,14 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
     # OKF v0.3 root log.md (NO frontmatter per OKF §9) — append-only
     log_path = out_dir / "log.md"
     if not log_path.exists():
-        log_path.write_text("# Vault Update Log\n", encoding="utf-8")
-    with log_path.open("a", encoding="utf-8") as lf:
-        lf.write(
-            f"\n## {today_str}\n* **Synthesis**: Synthesized {len(records)} sessions "
-            f"across {len(grouped)} day(s).\n"
-        )
+        _safe_write(log_path, out_dir, "# Vault Update Log\n")
+    _safe_write(
+        log_path,
+        out_dir,
+        f"\n## {today_str}\n* **Synthesis**: Synthesized {len(records)} sessions "
+        f"across {len(grouped)} day(s).\n",
+        "a",
+    )
 
     # Derived indexes — links only (regenerated from digest.jsonl; never copies of text)
     by_agent_groups: dict[str, list[dict]] = defaultdict(list)
@@ -664,10 +698,10 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
     for sub in ("by-agent", "by-project"):
         _reset_dir(out_dir / sub)
 
-    agent_slugs = {ag: safe_slug(ag) for ag in by_agent_groups}
+    agent_slugs = _slug_map(sorted(by_agent_groups))
     for ag, items in sorted(by_agent_groups.items()):
         _write_derived_index(out_dir / "by-agent" / agent_slugs[ag], out_dir, f"agent: {_md_cell(ag)}", items)
-    proj_slugs = {p: safe_slug(p) for p in by_project_groups}
+    proj_slugs = _slug_map(sorted(by_project_groups))
     for proj, items in sorted(by_project_groups.items()):
         _write_derived_index(out_dir / "by-project" / proj_slugs[proj], out_dir, f"project: {_md_cell(proj)}", items)
 
@@ -693,7 +727,7 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
             f"| [{r['date']}](by-day/{r['date']}.md) | `{_md_cell(r['agent'])}` | `{_md_cell(r['session_id'])}` | {_md_cell(r['first_prompt'])} |"
         )
 
-    (out_dir / "index.md").write_text("\n".join(root_idx) + "\n", encoding="utf-8")
+    _safe_write(out_dir / "index.md", out_dir, "\n".join(root_idx) + "\n")
 
     print(f"Synthesized {len(records)} sessions across {len(by_agent)} agents into {out_dir}")
     print(f"  - {out_dir / 'index.md'}")
