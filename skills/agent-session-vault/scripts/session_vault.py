@@ -7,6 +7,7 @@ macOS, and WSL. Never uses --delete so archived transcripts survive X-day prunin
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import fnmatch
 import hashlib
 import json
@@ -42,6 +43,8 @@ REDACT_PATTERNS = [
 ]
 
 SKIP_DIRS = {"node_modules", "cache", ".cache", "bin", "__pycache__", ".git", "venv", ".venv"}
+# Antigravity brain subdirs that contain tool outputs/artifacts/media, never transcript*.jsonl
+_TRANSCRIPT_SKIP_DIRS = SKIP_DIRS | {"steps", "tasks", "scratch", "browser", "media", "blobs", "artifacts"}
 
 _PAT_KV = REDACT_PATTERNS[0][0]
 _PAT_TOK = REDACT_PATTERNS[1][0]
@@ -266,15 +269,22 @@ def project_from_prompts(prompts: list[str]) -> str | None:
     return None
 
 
-def iter_matching_files(
-    base: Path, suffixes: tuple[str, ...], name_glob: str | None = None
-) -> Iterator[Path]:
+def _iter_matching_entries(
+    base: Path, suffixes: tuple[str, ...], name_glob: str | None = None, *, with_stat: bool = False
+) -> Iterator[tuple[Path, os.stat_result | None]]:
+    """Fast os.scandir walker with suffix-first filtering and known-irrelevant subtree pruning."""
     if not base.exists():
         return
     if base.is_file():
-        yield base
+        st: os.stat_result | None = None
+        if with_stat:
+            try:
+                st = base.stat()
+            except OSError:
+                st = None
+        yield base, st
         return
-    skip = SKIP_DIRS
+    skip = _TRANSCRIPT_SKIP_DIRS if name_glob == "transcript*.jsonl" else SKIP_DIRS
     simple_glob = bool(name_glob and "/" not in name_glob and os.sep not in name_glob)
     glob_match = fnmatch.fnmatchcase if os.name == "posix" else fnmatch.fnmatch
     parent_dir_req: str | None = None
@@ -317,23 +327,39 @@ def iter_matching_files(
                     continue
                 if suffixes and not name.endswith(suffixes):
                     continue
+                matched_path: Path | None = None
                 if parent_dir_req is not None:
                     if not match_parent:
                         continue
                     p = Path(entry.path)
                     if p.match(name_glob):  # type: ignore[arg-type]
-                        yield p
+                        matched_path = p
                 elif simple_glob:
                     if glob_match(name, name_glob):  # type: ignore[arg-type]
-                        yield Path(entry.path)
+                        matched_path = Path(entry.path)
                 elif name_glob:
                     p = Path(entry.path)
                     if p.match(name_glob):
-                        yield p
+                        matched_path = p
                 else:
-                    yield Path(entry.path)
+                    matched_path = Path(entry.path)
+                if matched_path is not None:
+                    entry_st: os.stat_result | None = None
+                    if with_stat:
+                        try:
+                            entry_st = entry.stat(follow_symlinks=True)
+                        except OSError:
+                            entry_st = None
+                    yield matched_path, entry_st
         if subdirs:
             stack.extend(reversed(subdirs))
+
+
+def iter_matching_files(
+    base: Path, suffixes: tuple[str, ...], name_glob: str | None = None
+) -> Iterator[Path]:
+    for fp, _st in _iter_matching_entries(base, suffixes, name_glob, with_stat=False):
+        yield fp
 
 
 def agent_registry(home: Path = HOME) -> dict[str, dict]:
@@ -419,9 +445,9 @@ def cmd_discover(args: argparse.Namespace) -> int:
     for name, cfg in reg.items():
         count, total_bytes = 0, 0
         for src, suffixes, glob_pat in cfg["sources"]:
-            for fp in iter_matching_files(src, suffixes, glob_pat):
+            for fp, st in _iter_matching_entries(src, suffixes, glob_pat, with_stat=True):
                 try:
-                    total_bytes += fp.stat().st_size
+                    total_bytes += st.st_size if st is not None else fp.stat().st_size
                     count += 1
                 except OSError:
                     pass
@@ -467,7 +493,26 @@ def copy_if_newer(src: Path, dst: Path) -> bool:
     return True
 
 
-def backup_sqlite_safe(src: Path, dst: Path) -> None:
+def _sqlite_needs_backup(src: Path, dst: Path) -> bool:
+    if not dst.exists():
+        return True
+    try:
+        s_st = src.stat()
+        d_st = dst.stat()
+    except OSError:
+        return True
+    wal = Path(f"{src}-wal")
+    try:
+        if wal.exists() and wal.stat().st_size > 0:
+            return True
+    except OSError:
+        return True
+    return not (s_st.st_size == d_st.st_size and s_st.st_mtime_ns <= d_st.st_mtime_ns)
+
+
+def backup_sqlite_safe(src: Path, dst: Path) -> bool:
+    if not _sqlite_needs_backup(src, dst):
+        return False
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp = dst.with_suffix(dst.suffix + ".tmp")
     if tmp.exists():
@@ -475,6 +520,12 @@ def backup_sqlite_safe(src: Path, dst: Path) -> None:
     with sqlite3.connect(f"file:{src}?mode=ro", uri=True) as s, sqlite3.connect(tmp) as d:
         s.backup(d)
     tmp.replace(dst)
+    try:
+        s_st = src.stat()
+        os.utime(dst, ns=(s_st.st_atime_ns, s_st.st_mtime_ns))
+    except OSError:
+        pass
+    return True
 
 
 def cmd_archive(args: argparse.Namespace) -> int:
@@ -522,9 +573,11 @@ def cmd_archive(args: argparse.Namespace) -> int:
             if db.is_file():
                 out_db = agent_dir / db.name
                 try:
-                    backup_sqlite_safe(db, out_db)
-                    agent_copied += 1
-                    copied_total += 1
+                    if backup_sqlite_safe(db, out_db):
+                        agent_copied += 1
+                        copied_total += 1
+                    else:
+                        skipped_total += 1
                 except Exception as exc:
                     print(f"WARN: sqlite backup failed for {db}: {exc}", file=sys.stderr)
         if agent_copied:
@@ -647,7 +700,9 @@ def parse_session_file(path: Path, agent: str, vault_root: Path) -> dict | None:
                     need_prompts = len(prompts) < 12
                     need_project = project is None and idx < 200
                     if not (need_prompts or need_project):
-                        continue
+                        # Fast tail line count once prompts and project are extracted
+                        msg_count += sum(1 for rest in f if rest.strip())
+                        break
                     try:
                         obj = json.loads(line)
                     except json.JSONDecodeError:
@@ -755,6 +810,50 @@ def _write_derived_index(dest: Path, root: Path, label: str, items: list[dict]) 
     _safe_write(dest / "index.md", root, "\n".join(lines) + "\n")
 
 
+def _parse_session_worker(item: tuple[str, str, str, int, int]) -> tuple[str, int, int, dict | None]:
+    fp_str, agent, vault_str, mtime_ns, size = item
+    rec = parse_session_file(Path(fp_str), agent, Path(vault_str))
+    return fp_str, mtime_ns, size, rec
+
+
+def _walk_vault_sessions(agent_dir: Path, vault_res: Path) -> list[tuple[Path, os.stat_result]]:
+    """Symlink-safe os.scandir walk under an agent archive directory."""
+    found: list[tuple[Path, os.stat_result]] = []
+    stack: list[str] = [str(agent_dir)]
+    while stack:
+        cur = stack.pop()
+        try:
+            it = os.scandir(cur)
+        except OSError:
+            continue
+        with it:
+            entries = list(it)
+        names_in_dir = {e.name for e in entries}
+        for entry in entries:
+            try:
+                if entry.is_symlink():
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(entry.path)
+                    continue
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+            except OSError:
+                continue
+            name = entry.name
+            if not (name.endswith(".jsonl") or name.endswith(".json")):
+                continue
+            if name == "transcript_full.jsonl" and "transcript.jsonl" in names_in_dir:
+                continue
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            found.append((Path(entry.path), st))
+    found.sort(key=lambda pair: pair[0])
+    return found
+
+
 def cmd_synthesize(args: argparse.Namespace) -> int:
     demo = bool(getattr(args, "demo", False))
     if demo:
@@ -799,25 +898,58 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
         )
         cutoff_ts = boundary.timestamp()
 
+    # Load incremental parse cache keyed by source_relpath -> [mtime_ns, size, schema_version, rec]
+    cache_path = out_dir / ".parse-cache.json"
+    parse_cache: dict[str, list] = {}
+    if cache_path.is_file() and not cache_path.is_symlink():
+        try:
+            loaded = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                parse_cache = loaded
+        except Exception:
+            parse_cache = {}
+
     records: list[dict] = []
+    to_parse: list[tuple[str, str, str, int, int, str]] = []
+    new_cache: dict[str, list] = {}
     vault_res = vault.resolve()
+    vault_str = str(vault)
     for agent_dir in sorted(p for p in vault.iterdir() if p.is_dir() and not p.is_symlink()):
         if not agent_dir.resolve().is_relative_to(vault_res):
             continue
         agent = agent_dir.name
-        for fp in sorted(agent_dir.rglob("*")):
-            if fp.is_symlink() or not fp.is_file() or fp.suffix not in (".jsonl", ".json"):
+        for fp, st in _walk_vault_sessions(agent_dir, vault_res):
+            if cutoff_ts and st.st_mtime < cutoff_ts:
                 continue
-            if not fp.resolve().is_relative_to(vault_res):
+            rel = fp.relative_to(vault).as_posix()
+            cached = parse_cache.get(rel)
+            if (
+                isinstance(cached, list)
+                and len(cached) == 4
+                and cached[0] == st.st_mtime_ns
+                and cached[1] == st.st_size
+                and cached[2] == SCHEMA_VERSION
+            ):
+                new_cache[rel] = cached
+                if isinstance(cached[3], dict):
+                    records.append(cached[3])
                 continue
-            if fp.name == "transcript_full.jsonl" and (fp.parent / "transcript.jsonl").exists():
-                continue
-            try:
-                if cutoff_ts and fp.stat().st_mtime < cutoff_ts:
-                    continue
-            except OSError:
-                continue
-            rec = parse_session_file(fp, agent, vault)
+            to_parse.append((str(fp), agent, vault_str, st.st_mtime_ns, st.st_size, rel))
+
+    if len(to_parse) >= 64:
+        workers = min(8, os.cpu_count() or 4)
+        work_items = [(fp_s, ag, vs, mns, sz) for fp_s, ag, vs, mns, sz, _rel in to_parse]
+        rel_by_fp = {fp_s: rel for fp_s, _ag, _vs, _mns, _sz, rel in to_parse}
+        with concurrent.futures.ProcessPoolExecutor(max_workers=workers) as pool:
+            for fp_s, mns, sz, rec in pool.map(_parse_session_worker, work_items, chunksize=32):
+                rel = rel_by_fp[fp_s]
+                new_cache[rel] = [mns, sz, SCHEMA_VERSION, rec]
+                if rec:
+                    records.append(rec)
+    else:
+        for fp_s, ag, vs, mns, sz, rel in to_parse:
+            rec = parse_session_file(Path(fp_s), ag, Path(vs))
+            new_cache[rel] = [mns, sz, SCHEMA_VERSION, rec]
             if rec:
                 records.append(rec)
 
@@ -826,6 +958,8 @@ def cmd_synthesize(args: argparse.Namespace) -> int:
     digest_path = out_dir / "digest.jsonl"
     digest_text = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in records)
     _safe_write(digest_path, out_dir, digest_text)
+    if new_cache:
+        _safe_write(cache_path, out_dir, json.dumps(new_cache, ensure_ascii=False, separators=(",", ":")))
 
     grouped: dict[str, list[dict]] = defaultdict(list)
     for r in records:
