@@ -689,3 +689,48 @@ def test_iter_matching_files_and_manifest_parity(tmp_path: Path) -> None:
     src.write_text("v2 longer\n", encoding="utf-8")
     assert sv.copy_if_newer(src, dst) is True
     assert dst.read_text(encoding="utf-8") == "v2 longer\n"
+
+
+def test_discover_prunes_non_transcript_brain_subdirs(tmp_path: Path) -> None:
+    fake_home = tmp_path / "home"
+    brain = fake_home / ".gemini" / "antigravity-cli" / "brain" / "sess-1"
+    (brain / ".system_generated" / "logs").mkdir(parents=True)
+    (brain / ".system_generated" / "logs" / "transcript.jsonl").write_text(
+        json.dumps({"type": "USER_INPUT", "content": "real transcript"}) + "\n",
+        encoding="utf-8",
+    )
+    # Thousands of noisy step outputs / task logs should be pruned without losing transcripts
+    steps_dir = brain / ".system_generated" / "steps" / "1"
+    steps_dir.mkdir(parents=True)
+    (steps_dir / "output.txt").write_text("huge step output", encoding="utf-8")
+    disc = json.loads(run_cli("discover", "--home", str(fake_home), "--json").stdout)
+    agy = next(r for r in disc if r["agent"] == "antigravity-cli")
+    assert agy["files"] == 1
+
+
+def test_synthesize_incremental_cache_reuses_unchanged_and_updates_modified(tmp_path: Path) -> None:
+    import os
+
+    vault = tmp_path / "vault"
+    sess = vault / "codex" / "sessions"
+    sess.mkdir(parents=True)
+    f1 = sess / "s1.jsonl"
+    f1.write_text(json.dumps({"role": "user", "content": "initial prompt alpha"}) + "\n", encoding="utf-8")
+    out = tmp_path / "synth"
+
+    run_cli("synthesize", "--vault", str(vault), "--out", str(out), "--days", "0")
+    assert (out / ".parse-cache.json").is_file()
+    dig1 = (out / "digest.jsonl").read_text(encoding="utf-8")
+    assert "initial prompt alpha" in dig1
+
+    # Second run hits cache and emits identical digest
+    run_cli("synthesize", "--vault", str(vault), "--out", str(out), "--days", "0")
+    assert (out / "digest.jsonl").read_text(encoding="utf-8") == dig1
+
+    # Modifying the file invalidates its cache entry cleanly
+    f1.write_text(json.dumps({"role": "user", "content": "updated prompt beta"}) + "\n", encoding="utf-8")
+    st = f1.stat()
+    os.utime(f1, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+    run_cli("synthesize", "--vault", str(vault), "--out", str(out), "--days", "0")
+    dig3 = (out / "digest.jsonl").read_text(encoding="utf-8")
+    assert "updated prompt beta" in dig3 and "initial prompt alpha" not in dig3
