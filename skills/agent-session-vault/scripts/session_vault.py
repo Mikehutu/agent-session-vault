@@ -38,17 +38,32 @@ REDACT_PATTERNS = [
         ),
         "[REDACTED_TOKEN]",
     ),
+    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), "[REDACTED_AWS_KEY]"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"), "[REDACTED_JWT]"),
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"), "[REDACTED_PEM_KEY]"),
+    (re.compile(r"\b\d{8,10}:[A-Za-z0-9_-]{35}\b"), "[REDACTED_BOT_TOKEN]"),
+    (re.compile(r"://[^\s:@/]+:[^\s@/]+@"), "://[REDACTED_CREDS]@"),
+    (re.compile(r"\b192\.168\.\d{1,3}\.\d{1,3}\b"), "[REDACTED_LAN_IP]"),
+    (re.compile(r"\b100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d{1,3}\.\d{1,3}\b"), "[REDACTED_TAILNET_IP]"),
     (re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b"), "[REDACTED_EMAIL]"),
     (re.compile(r"\b[A-Fa-f0-9]{40,}\b"), "[REDACTED_HEX]"),
 ]
 
 SKIP_DIRS = {"node_modules", "cache", ".cache", "bin", "__pycache__", ".git", "venv", ".venv"}
+SKIP_FILES = {"auth.json", "credentials.json", "cookies.json", "tokens.json"}
 # Antigravity brain subdirs that contain tool outputs/artifacts/media, never transcript*.jsonl
 _TRANSCRIPT_SKIP_DIRS = SKIP_DIRS | {"steps", "tasks", "scratch", "browser", "media", "blobs", "artifacts"}
 
 _PAT_KV = REDACT_PATTERNS[0][0]
 _PAT_TOK = REDACT_PATTERNS[1][0]
-_PAT_HEX = REDACT_PATTERNS[3][0]
+_PAT_AWS = REDACT_PATTERNS[2][0]
+_PAT_JWT = REDACT_PATTERNS[3][0]
+_PAT_PEM = REDACT_PATTERNS[4][0]
+_PAT_BOT = REDACT_PATTERNS[5][0]
+_PAT_URL_CREDS = REDACT_PATTERNS[6][0]
+_PAT_LAN_IP = REDACT_PATTERNS[7][0]
+_PAT_TAILNET_IP = REDACT_PATTERNS[8][0]
+_PAT_HEX = REDACT_PATTERNS[10][0]
 _WS_RE = re.compile(r"\s")
 _LOCAL_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._%+-")
 _ASCII_WORD_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_")
@@ -128,6 +143,20 @@ def _redact_chunk(s: str) -> str:
         or "AIza" in s
     ):
         s = _PAT_TOK.sub("[REDACTED_TOKEN]", s)
+    if "AKIA" in s:
+        s = _PAT_AWS.sub("[REDACTED_AWS_KEY]", s)
+    if "eyJ" in s and "." in s:
+        s = _PAT_JWT.sub("[REDACTED_JWT]", s)
+    if "-----BEGIN " in s:
+        s = _PAT_PEM.sub("[REDACTED_PEM_KEY]", s)
+    if ":" in s and len(s) >= 44:
+        s = _PAT_BOT.sub("[REDACTED_BOT_TOKEN]", s)
+    if "://" in s and "@" in s:
+        s = _PAT_URL_CREDS.sub("://[REDACTED_CREDS]@", s)
+    if "192.168." in s:
+        s = _PAT_LAN_IP.sub("[REDACTED_LAN_IP]", s)
+    if "100." in s:
+        s = _PAT_TAILNET_IP.sub("[REDACTED_TAILNET_IP]", s)
     if "@" in s:
         s = _sub_emails_linear(s)
     if len(s) >= 40:
@@ -151,9 +180,9 @@ def redact(text: str, max_len: int = 280) -> str:
         s = _redact_chunk(s)
         return (s[: max_len - 1].rstrip() + "…") if len(s) > max_len else s
 
-    # Safety margin (> max KV prefix length "refresh_token :") guarantees any KV
-    # match spanning `cut` cannot modify s[:max_len].
-    safe_len = max_len + 32
+    # Safety margin (> max KV/PEM prefix spanning `cut`) guarantees any match
+    # spanning `cut` cannot modify s[:max_len].
+    safe_len = max_len + 64
     win = base_win
     step = base_win
     while start + win < n:
@@ -276,6 +305,8 @@ def _iter_matching_entries(
     if not base.exists():
         return
     if base.is_file():
+        if base.is_symlink() or base.name.lower() in SKIP_FILES:
+            return
         st: os.stat_result | None = None
         if with_stat:
             try:
@@ -321,9 +352,11 @@ def _iter_matching_entries(
                         subdirs.append(entry.path)
                     continue
                 try:
-                    if entry.is_symlink() and entry.is_dir(follow_symlinks=True):
+                    if entry.is_symlink():
                         continue
                 except OSError:
+                    continue
+                if name.lower() in SKIP_FILES:
                     continue
                 if suffixes and not name.endswith(suffixes):
                     continue
@@ -600,15 +633,19 @@ def cmd_archive(args: argparse.Namespace) -> int:
                         stack.append(entry.path)
                         continue
                     name = entry.name
-                    if name == "MANIFEST.sha256" or os.path.splitext(name)[1] not in manifest_suffixes:
+                    if (
+                        name == "MANIFEST.sha256"
+                        or name.lower() in SKIP_FILES
+                        or os.path.splitext(name)[1] not in manifest_suffixes
+                    ):
                         continue
                     if not entry.is_file(follow_symlinks=True):
                         continue
-                    st = entry.stat(follow_symlinks=True)
+                    digest = sha256_file(Path(entry.path))
                 except OSError:
                     continue
                 rel = os.path.relpath(entry.path, dest_str).replace(os.sep, "/")
-                manifest_entries.append((rel.split("/"), f"{st.st_size}\t{int(st.st_mtime)}\t{rel}"))
+                manifest_entries.append((rel.split("/"), f"{digest}  {rel}"))
     manifest_entries.sort(key=lambda item: item[0])
     manifest_lines = [line for _, line in manifest_entries]
     (dest / "MANIFEST.sha256").write_text("\n".join(manifest_lines) + "\n", encoding="utf-8")
@@ -626,11 +663,11 @@ def cmd_archive(args: argparse.Namespace) -> int:
             f"{dest}/",
             f"{args.remote.rstrip('/')}/",
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True)
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
         if res.returncode != 0:
-            print(f"WARN: remote mirror failed: {res.stderr.strip()}", file=sys.stderr)
-        else:
-            print(f"  OK append-only remote mirror -> {args.remote}")
+            print(f"ERROR: remote mirror failed: {res.stderr.strip()}", file=sys.stderr)
+            return res.returncode or 1
+        print(f"  OK append-only remote mirror -> {args.remote}")
 
     print(f"Archive complete at {dest}: {copied_total} updated, {skipped_total} unchanged (append-only).")
     return 0
@@ -659,7 +696,7 @@ def extract_user_prompts_from_obj(obj: object) -> list[str]:
                     prompts.append(joined)
                     break
 
-    for nested_key in ("message", "payload"):
+    for nested_key in ("message", "payload", "$set"):
         nested = obj.get(nested_key)
         if isinstance(nested, dict):
             prompts.extend(extract_user_prompts_from_obj(nested))
@@ -676,7 +713,9 @@ def extract_user_prompts_from_obj(obj: object) -> list[str]:
 
 
 def parse_session_file(path: Path, agent: str, vault_root: Path) -> dict | None:
-    if path.name == "sessions.json":
+    if path.name == "sessions.json" or path.name.lower() in SKIP_FILES:
+        return None
+    if agent == "gemini-cli" and "-a2a-serv" in path.name:
         return None
     try:
         st = path.stat()
@@ -841,7 +880,7 @@ def _walk_vault_sessions(agent_dir: Path, vault_res: Path) -> list[tuple[Path, o
             except OSError:
                 continue
             name = entry.name
-            if not (name.endswith(".jsonl") or name.endswith(".json")):
+            if name.lower() in SKIP_FILES or not (name.endswith(".jsonl") or name.endswith(".json")):
                 continue
             if name == "transcript_full.jsonl" and "transcript.jsonl" in names_in_dir:
                 continue
@@ -1279,10 +1318,12 @@ def cmd_install_cron(args: argparse.Namespace) -> int:
         print("# Dry-run (pass --apply to install in your user crontab):")
         print(cron_cmd)
         return 0
-    existing = subprocess.run(["crontab", "-l"], capture_output=True, text=True).stdout
+    existing = subprocess.run(["crontab", "-l"], capture_output=True, text=True, timeout=15).stdout
     filtered = [ln for ln in existing.splitlines() if "session_vault.py" not in ln]
     filtered.append(cron_cmd)
-    proc = subprocess.run(["crontab", "-"], input="\n".join(filtered) + "\n", text=True, capture_output=True)
+    proc = subprocess.run(
+        ["crontab", "-"], input="\n".join(filtered) + "\n", text=True, capture_output=True, timeout=15
+    )
     if proc.returncode != 0:
         print(f"ERROR installing crontab: {proc.stderr}", file=sys.stderr)
         return 1

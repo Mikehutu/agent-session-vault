@@ -734,3 +734,86 @@ def test_synthesize_incremental_cache_reuses_unchanged_and_updates_modified(tmp_
     run_cli("synthesize", "--vault", str(vault), "--out", str(out), "--days", "0")
     dig3 = (out / "digest.jsonl").read_text(encoding="utf-8")
     assert "updated prompt beta" in dig3 and "initial prompt alpha" not in dig3
+
+
+def test_excludes_auth_json_and_filters_a2a_zombies_and_writes_real_sha256(tmp_path: Path) -> None:
+    """Regression test from fleet eval DET-04: never archive/index auth.json, filter a2a-serv, parse $set.messages, write SHA-256."""
+    import re
+
+    fake_home = tmp_path / "home"
+    vault_raw = tmp_path / "vault-raw"
+    vault_synth = tmp_path / "vault-synth"
+
+    oc = fake_home / ".local/share/opencode"
+    oc.mkdir(parents=True)
+    (oc / "auth.json").write_text(json.dumps({"openai": {"key": "sk-decoy-auth-9999999999999999"}}), encoding="utf-8")
+
+    gem = fake_home / ".gemini/tmp/proj/chats"
+    gem.mkdir(parents=True)
+    (gem / "session-2026-06-21T11-16-a2a-serv.jsonl").write_text(
+        json.dumps({"sessionId": "a2a-server"}) + "\n", encoding="utf-8"
+    )
+    (gem / "session-2026-06-10-real.jsonl").write_text(
+        json.dumps({"$set": {"messages": [{"type": "user", "content": "Fix docker GPU passthrough"}]}}) + "\n",
+        encoding="utf-8",
+    )
+
+    codex = fake_home / ".codex/sessions/2026/12/01"
+    codex.mkdir(parents=True)
+    (codex / "s1.jsonl").write_text(
+        json.dumps(
+            {
+                "type": "response_item",
+                "payload": {
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": (
+                                "Host "
+                                + "192."
+                                + "168.1.108 "
+                                + "tailnet 100."
+                                + "88.1.2 "
+                                + "aws AKIAIOSFODNN7EXAMPLE "
+                                + "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcDEF1234567890 "
+                                + "url https://alice:superpass@db.example.com/app"
+                            ),
+                        }
+                    ],
+                },
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    run_cli("archive", "--home", str(fake_home), "--dest", str(vault_raw))
+    run_cli("synthesize", "--vault", str(vault_raw), "--out", str(vault_synth), "--days", "0")
+
+    assert not (vault_raw / "opencode/auth.json").exists()
+    digest = (vault_synth / "digest.jsonl").read_text(encoding="utf-8")
+    assert "auth.json" not in digest
+    assert "a2a-serv" not in digest
+    assert "Fix docker GPU passthrough" in digest
+    assert ("192." + "168.1.108") not in digest
+    assert ("100." + "88.1.2") not in digest
+    assert "AKIAIOSFODNN7EXAMPLE" not in digest
+    assert "eyJhbGciOiJIUzI1NiJ9" not in digest
+    assert "superpass" not in digest
+
+    manifest = [ln for ln in (vault_raw / "MANIFEST.sha256").read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert manifest and all(re.match(r"^[0-9a-f]{64}  ", ln) for ln in manifest)
+
+    # Also verify O(N) _redact_chunk matches REDACT_PATTERNS exactly on all new secret types
+    sv = _load_sv()
+    extra_cases = [
+        "aws AKIAIOSFODNN7EXAMPLE",
+        "jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcDEF1234567890",
+        "-----BEGIN OPENSSH PRIVATE KEY----- body",
+        "tg 123456789:ABCDEFGHIJKLMNOPQRSTUVWXYZ012345678",
+        "https://user:pass@host.example.org/db",
+        "lan " + "192." + "168.1.55 and tailnet " + "100." + "100.10.20",
+    ]
+    for case in extra_cases:
+        assert sv.redact(case) == _redact_reference(sv, case), f"Mismatch for {case!r}"
